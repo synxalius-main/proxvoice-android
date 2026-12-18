@@ -17,15 +17,18 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.graphics.Color;
+import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebViewClient;
 import android.widget.EditText;
 
@@ -34,6 +37,8 @@ import java.util.List;
 
 public class MainActivity extends Activity {
     static final String DEFAULT_SERVER = "https://proxvoice.maythawin-sae.workers.dev";
+    // The Worlex shop: log in there to make and manage your own rooms. It stays inside the app.
+    static final String STORE = "https://worlex-group.maythawin-sae.workers.dev";
     private static final int ASK_PERMS = 1;
 
     private WebView web;
@@ -52,11 +57,32 @@ public class MainActivity extends Activity {
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setMediaPlaybackRequiresUserGesture(false);
+        web.addJavascriptInterface(new Bridge(), "PVAndroid");
         web.setWebViewClient(new WebViewClient() {
-            // remember the room page so the app opens straight into it next time
+            // ProxVoice and the shop open in the app; any other link opens in the phone's browser.
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+                Uri u = req.getUrl();
+                if (!req.isForMainFrame() || inApp(u)) return false;
+                openOutside(u);
+                return true;
+            }
+
+            // The room list switches rooms without loading a new page, so watch the address instead.
+            @Override
+            public void doUpdateVisitedHistory(WebView view, String url, boolean reload) {
+                Uri u = Uri.parse(url);
+                if (!sameHost(u, server())) return;
+                String path = u.getPath() == null ? "/" : u.getPath();
+                if (path.startsWith("/r/")) prefs.edit().putString("lastUrl", url).apply();
+                else if (path.equals("/") || path.isEmpty()) prefs.edit().remove("lastUrl").apply();
+            }
+
+            // The page's share button uses the phone's share sheet (send the room link and password to friends).
             @Override
             public void onPageFinished(WebView view, String url) {
-                if (url != null && url.contains("/r/")) prefs.edit().putString("lastUrl", url).apply();
+                view.evaluateJavascript("if(window.PVAndroid&&!navigator.share){navigator.share=function(d){d=d||{};"
+                    + "PVAndroid.share(String(d.title||''),String(d.text||''),String(d.url||''));return Promise.resolve();};}", null);
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
@@ -74,8 +100,54 @@ public class MainActivity extends Activity {
         setContentView(web);
 
         askPermissions();
-        if (saved != null) web.restoreState(saved);
+        String link = linkFrom(getIntent());
+        if (link != null) web.loadUrl(link);
+        else if (saved != null) web.restoreState(saved);
         else web.loadUrl(prefs.getString("lastUrl", server()));
+    }
+
+    // A room link (https://proxvoice.../r/<room>) tapped in LINE, Discord etc. opens that room here.
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        String link = linkFrom(intent);
+        if (link != null) web.loadUrl(link);
+    }
+
+    private String linkFrom(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction()) || intent.getData() == null) return null;
+        Uri u = intent.getData();
+        return "https".equals(u.getScheme()) && sameHost(u, server()) ? u.toString() : null;
+    }
+
+    private static boolean sameHost(Uri u, String base) {
+        String h = Uri.parse(base).getHost();
+        return u != null && u.getHost() != null && u.getHost().equalsIgnoreCase(h);
+    }
+
+    private boolean inApp(Uri u) {
+        String scheme = u.getScheme();
+        if (!"https".equals(scheme) && !"http".equals(scheme)) return false;
+        return sameHost(u, server()) || sameHost(u, STORE);
+    }
+
+    private void openOutside(Uri u) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, u).addCategory(Intent.CATEGORY_BROWSABLE));
+        } catch (Exception ignored) {
+            // no app on the phone can open this link
+        }
+    }
+
+    // Exposed to the page as window.PVAndroid. Only opens the share sheet; reads nothing from the phone.
+    class Bridge {
+        @JavascriptInterface
+        public void share(String title, String text, String url) {
+            String body = text == null || text.isEmpty() ? url : (url == null || url.isEmpty() || text.contains(url) ? text : text + "\n" + url);
+            Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, body);
+            if (title != null && !title.isEmpty()) send.putExtra(Intent.EXTRA_SUBJECT, title);
+            runOnUiThread(() -> startActivity(Intent.createChooser(send, "ส่งห้องให้เพื่อน")));
+        }
     }
 
     private String server() {
@@ -134,17 +206,23 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        String here = web.getUrl();
+        boolean inShop = here != null && sameHost(Uri.parse(here), STORE);
+        List<String> items = new ArrayList<>();
+        List<Runnable> acts = new ArrayList<>();
+        if (inShop && web.canGoBack()) { items.add("ย้อนกลับ"); acts.add(web::goBack); }
+        items.add("กลับไปเล่นเกม (เสียงยังทำงาน)"); acts.add(() -> moveTaskToBack(true));
+        items.add("รายชื่อห้องทั้งหมด"); acts.add(() -> {
+            prefs.edit().remove("lastUrl").apply();
+            web.loadUrl(server());
+        });
+        items.add("ห้องของฉัน (สร้าง / ตั้งรหัสห้อง)"); acts.add(() -> web.loadUrl(server() + "?app=1#owner"));
+        items.add("โหลดหน้าใหม่"); acts.add(web::reload);
+        items.add("ตั้งค่าเซิร์ฟเวอร์"); acts.add(this::changeServer);
+        items.add("ปิดแอป (หยุดเสียง)"); acts.add(this::quit);
         new AlertDialog.Builder(this)
             .setTitle("ProxVoice")
-            .setItems(new String[] {"กลับไปเล่นเกม (เสียงยังทำงาน)", "เปลี่ยนห้อง (หน้าแรก)", "โหลดหน้าใหม่", "ตั้งค่าเซิร์ฟเวอร์", "ปิดแอป (หยุดเสียง)"}, (d, which) -> {
-                if (which == 0) moveTaskToBack(true);
-                else if (which == 1) {
-                    prefs.edit().remove("lastUrl").apply();
-                    web.loadUrl(server());
-                } else if (which == 2) web.reload();
-                else if (which == 3) changeServer();
-                else quit();
-            })
+            .setItems(items.toArray(new String[0]), (d, which) -> acts.get(which).run())
             .show();
     }
 
